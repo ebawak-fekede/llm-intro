@@ -94,11 +94,15 @@ class CausalSelfAttention(nn.Module):
         self.resid_dropout = nn.Dropout(dropout)
 
         # Causal mask: True = may attend, False = blocked (future tokens).
+        # NOTE: dtype must be bool. A float mask is *additive* in SDPA
+        # (+1 to past scores, 0 elsewhere), which barely changes attention
+        # and lets the model see the future -- it then "cheats" by copying
+        # the next token, loss collapses to ~0 and generation is gibberish.
         self.register_buffer(
             "mask",
-            torch.tril(torch.ones(block_size, block_size)).view(
-                1, 1, block_size, block_size
-            ),
+            torch.tril(
+                torch.ones(block_size, block_size, dtype=torch.bool)
+            ).view(1, 1, block_size, block_size),
             persistent=False,
         )
 
@@ -247,6 +251,9 @@ def main():
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    # bf16 autocast: run the matrix multiplies in bfloat16 (fast tensor
+    # cores), keep the rest in float32. ~2x faster on modern GPUs.
+    use_amp = device == "cuda"
     torch.manual_seed(1337)
     print(f"device: {device}")
 
@@ -279,7 +286,8 @@ def main():
             losses = torch.zeros(eval_iters)
             for i in range(eval_iters):
                 x, y = get_batch(data, args.block_size, args.batch_size, device)
-                _, loss = model(x, y)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    _, loss = model(x, y)
                 losses[i] = loss.item()
             out[name] = losses.mean().item()
         model.train()
@@ -314,7 +322,8 @@ def main():
                 print(f"  saved checkpoint ({args.out})")
 
         x, y = get_batch(train_data, args.block_size, args.batch_size, device)
-        _, loss = model(x, y)
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+            _, loss = model(x, y)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()

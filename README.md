@@ -31,6 +31,7 @@ plus alignment training (RLHF/instruction tuning) on top.
 |---|---|
 | `train_gpt.py` | Tokenizer, GPT model, training loop, text sampling. Read this top to bottom. |
 | `sample.py` | Generate text from a saved checkpoint. |
+| `test_causal.py` | Verifies the model can't see future tokens (the classic GPT bug). |
 | `data/tinyshakespeare.txt` | ~1.1 MB of Shakespeare. Small enough to iterate fast. |
 | `checkpoints/` | Saved model weights (created by training). |
 
@@ -48,28 +49,56 @@ uv pip install torch --index-url https://download.pytorch.org/whl/cu128
 Verify CUDA:
 
 ```bash
-.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+LD_LIBRARY_PATH=/run/opengl-driver/lib \
+  .venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 ```
+
+> **NixOS note:** the NVIDIA driver lives in `/run/opengl-driver/lib`, which
+> torch doesn't search by default. Prefix every command with
+> `LD_LIBRARY_PATH=/run/opengl-driver/lib` (or export it in your shell) or
+> CUDA silently falls back to CPU.
 
 ## Train
 
 Quick smoke test (a few minutes, loss drops from ~4.2 to ~2.5):
 
 ```bash
-.venv/bin/python train_gpt.py --max_iters 300
+LD_LIBRARY_PATH=/run/opengl-driver/lib .venv/bin/python train_gpt.py --max_iters 300
 ```
 
-Real run (~15-25 min on an RTX 5060, val loss ~1.5):
+Real run (~11 min on an RTX 5060, val loss ~1.47):
 
 ```bash
-.venv/bin/python train_gpt.py
+LD_LIBRARY_PATH=/run/opengl-driver/lib .venv/bin/python train_gpt.py
 ```
+
+Training uses bf16 autocast (tensor-core matmuls, float32 elsewhere) for ~3x
+throughput. Early samples are gibberish — that's the model before it has
+learned anything; letters gradually become words around step 1000-2000.
 
 ## Sample
 
 ```bash
-.venv/bin/python sample.py --prompt "ROMEO:" --tokens 500
+LD_LIBRARY_PATH=/run/opengl-driver/lib .venv/bin/python sample.py --prompt "ROMEO:" --tokens 500
 ```
+
+## Sanity check: the causal mask
+
+```bash
+.venv/bin/python test_causal.py
+```
+
+The causal mask is the single easiest thing to get wrong in a GPT. If
+attention can see *future* tokens, the model doesn't learn to predict —
+it learns to copy the next token. Training and validation loss both
+collapse to ~0 (it looks like a perfect model!) but generated text is
+gibberish, because at sampling time there is no future token to copy.
+
+This repo hit exactly that bug during development: the mask was a float
+tensor, which `scaled_dot_product_attention` interprets as an *additive*
+mask (+1 to past scores) instead of a boolean keep/block mask. One
+`dtype=torch.bool` fixed it. `test_causal.py` locks the invariant:
+changing future tokens must not change earlier logits.
 
 ## Reading the numbers
 
